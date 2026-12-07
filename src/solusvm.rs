@@ -2,10 +2,13 @@
 //! and SolusVM v1 (admin API, `/api/admin/command.php`, `rdtype=json`).
 //! Credentials: the server "API key" field holds `key:pass` for Virtualizor
 //! and `id:key` for SolusVM.
+//!
+//! Client SSO (`sso_url`): optional `sso_url` template, else SolusVM
+//! `client-key-login` one-time hashes → `/auth.php?_a=…&_b=…`.
 use pelty_provisioning::http::call_raw;
 use pelty_provisioning::http::Method;
 use pelty_provisioning::util::{
-    form, gen_password, hostname, new_password, short_username, str_or,
+    enc, form, gen_password, hostname, new_password, short_username, str_or,
 };
 use pelty_provisioning::{
     cfg_str, cfg_u64_or, fld, remote_id, BoxFuture, Created, ModuleInfo, ProvisionError,
@@ -65,6 +68,54 @@ async fn svm(server: &ServerConn, action: &str, args: &[(&str, &str)]) -> Provis
     Ok(r)
 }
 
+/// One-time client panel login via `client-key-login` (`hasha` / `hashb`).
+async fn one_time_login_url(server: &ServerConn, svc: &ServiceCtx) -> ProvisionResult<String> {
+    let id = num_id(svc)?.to_string();
+    let user = svc
+        .module_data
+        .get("username")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let r = match user.as_deref() {
+        Some(u) => {
+            svm(
+                server,
+                "client-key-login",
+                &[("vserverid", id.as_str()), ("username", u), ("forward", "1")],
+            )
+            .await?
+        }
+        None => {
+            svm(
+                server,
+                "client-key-login",
+                &[("vserverid", id.as_str()), ("forward", "1")],
+            )
+            .await?
+        }
+    };
+    let hasha = r
+        .get("hasha")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ProvisionError::Transient("SolusVM returned no hasha".into()))?;
+    let hashb = r
+        .get("hashb")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ProvisionError::Transient("SolusVM returned no hashb".into()))?;
+    Ok(format!(
+        "{}/auth.php?_a={}&_b={}",
+        server.base_url.trim_end_matches('/'),
+        enc(hasha),
+        enc(hashb)
+    ))
+}
+
 impl ProvisioningModule for SolusVm {
     fn info(&self) -> ModuleInfo {
         ModuleInfo {
@@ -84,7 +135,7 @@ impl ProvisioningModule for SolusVm {
     }
 
     fn custom_actions(&self) -> &'static [&'static str] {
-        &["start", "stop", "reboot", "change_password", "rebuild"]
+        &["start", "stop", "reboot", "change_password", "rebuild", "login"]
     }
 
     fn test_connection<'a>(&'a self, server: &'a ServerConn) -> BoxFuture<'a, ProvisionResult<()>> {
@@ -273,8 +324,49 @@ impl ProvisioningModule for SolusVm {
                     .await
                     .map(|_| json!({ "ok": true }))
                 }
+                "login" => {
+                    let url = one_time_login_url(server, svc).await?;
+                    Ok(json!({ "url": url }))
+                }
                 _ => Err(ProvisionError::Config(format!("unknown action {action}"))),
             }
         })
+    }
+
+    fn sso_url<'a>(
+        &'a self,
+        server: &'a ServerConn,
+        svc: &'a ServiceCtx,
+        token: &'a str,
+    ) -> BoxFuture<'a, ProvisionResult<Option<String>>> {
+        Box::pin(async move {
+            if let Some(u) = pelty_provisioning::sso::template_url(server, svc, token) {
+                return Ok(Some(u));
+            }
+            Ok(Some(one_time_login_url(server, svc).await?))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_auth_php_url() {
+        let server = ServerConn {
+            base_url: "https://svm.example/".into(),
+            api_key: "id:key".into(),
+            config: json!({}),
+        };
+        assert_eq!(
+            format!(
+                "{}/auth.php?_a={}&_b={}",
+                server.base_url.trim_end_matches('/'),
+                enc("abc"),
+                enc("def")
+            ),
+            "https://svm.example/auth.php?_a=abc&_b=def"
+        );
     }
 }
