@@ -83,7 +83,11 @@ async fn one_time_login_url(server: &ServerConn, svc: &ServiceCtx) -> ProvisionR
             svm(
                 server,
                 "client-key-login",
-                &[("vserverid", id.as_str()), ("username", u), ("forward", "1")],
+                &[
+                    ("vserverid", id.as_str()),
+                    ("username", u),
+                    ("forward", "1"),
+                ],
             )
             .await?
         }
@@ -135,7 +139,14 @@ impl ProvisioningModule for SolusVm {
     }
 
     fn custom_actions(&self) -> &'static [&'static str] {
-        &["start", "stop", "reboot", "change_password", "rebuild", "login"]
+        &[
+            "start",
+            "stop",
+            "reboot",
+            "change_password",
+            "rebuild",
+            "login",
+        ]
     }
 
     fn test_connection<'a>(&'a self, server: &'a ServerConn) -> BoxFuture<'a, ProvisionResult<()>> {
